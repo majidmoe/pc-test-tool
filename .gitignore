@@ -1,0 +1,14 @@
+# third-party programs - downloaded by setup.ps1, never committed (licences don't allow redistribution for all of them)
+tools/
+
+# test results contain drive serial numbers, PC names and crash history
+Results/
+PC-Test-Results/
+
+# local-only profiles (e.g. a specific listing you are checking)
+profiles.local.json
+
+.env*
+*.log
+Thumbs.db
+desktop.ini

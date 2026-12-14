@@ -1,0 +1,63 @@
+{
+  "_readme": "Expected numbers per PC. The tool picks the first profile whose cpu AND gpu text both appear in the detected names. Edit numbers here, not in the script. null = don't check. 'listing' holds what the seller advertised (board, card maker PCI vendor ID, drive models) so swapped parts are caught.",
+  "profiles": [
+    {
+      "id": "example-9800x3d-4090",
+      "name": "Example: Ryzen 7 9800X3D + RTX 4090",
+      "match": { "cpu": "9800X3D", "gpu": "4090" },
+      "listing": {
+        "board_contains": null,
+        "gpu_subvendor": null,
+        "gpu_subvendor_name": null,
+        "drive_models": [],
+        "claimed_age_months": null
+      },
+      "cpu": {
+        "threads": 16,
+        "cb23_min_ok": 21500,
+        "cb23_flag_below": 20000,
+        "cb23_oc_above": 24000,
+        "temp_warn": 90,
+        "temp_flag": 95,
+        "boost_stock_mhz": 5200,
+        "boost_oc_mhz": 5300
+      },
+      "gpu": {
+        "vram_gb": 24,
+        "temp_warn": 83,
+        "temp_flag": 88,
+        "hotspot_warn": 95,
+        "hotspot_flag": 105,
+        "hotspot_delta_warn": 20,
+        "hotspot_delta_flag": 28,
+        "memjunction_warn": 100,
+        "memjunction_flag": 106,
+        "clock_oc_mhz": 2950,
+        "v16pin_warn": 11.8,
+        "v16pin_flag": 11.6,
+        "pcie_gen": 4,
+        "pcie_width": 16,
+        "pcie_width_alt": null,
+        "pcie_width_note": null
+      },
+      "ram": { "total_gb": 32, "modules": 2, "speed_mts": 6000 },
+      "drives": { "health_warn": 90, "health_flag": 80, "hours_warn": null, "writes_tb_warn": null }
+    }
+  ],
+  "_listing_example": {
+    "board_contains": "X870E AORUS PRO",
+    "gpu_subvendor": "1458",
+    "gpu_subvendor_name": "GIGABYTE (PCI vendor IDs: 1458 GIGABYTE, 1043 ASUS, 1462 MSI, 19DA ZOTAC, 3842 EVGA, 1569 Palit, 10B0 Gainward, 196E PNY)",
+    "drive_models": ["9100 PRO", "990 PRO", "990 PRO"],
+    "claimed_age_months": 10
+  },
+  "generic": {
+    "id": "generic",
+    "name": "Unknown PC (no saved profile: only errors and general limits are checked)",
+    "listing": { "board_contains": null, "gpu_subvendor": null, "gpu_subvendor_name": null, "drive_models": [], "claimed_age_months": null },
+    "cpu": { "threads": null, "cb23_min_ok": null, "cb23_flag_below": null, "cb23_oc_above": null, "temp_warn": 90, "temp_flag": 98, "boost_stock_mhz": null, "boost_oc_mhz": null },
+    "gpu": { "vram_gb": null, "temp_warn": 85, "temp_flag": 90, "hotspot_warn": 100, "hotspot_flag": 108, "hotspot_delta_warn": 20, "hotspot_delta_flag": 28, "memjunction_warn": 100, "memjunction_flag": 106, "clock_oc_mhz": null, "v16pin_warn": 11.8, "v16pin_flag": 11.6, "pcie_gen": null, "pcie_width": null, "pcie_width_alt": null, "pcie_width_note": null },
+    "ram": { "total_gb": null, "modules": null, "speed_mts": null },
+    "drives": { "health_warn": 90, "health_flag": 80, "hours_warn": null, "writes_tb_warn": null }
+  }
+}
