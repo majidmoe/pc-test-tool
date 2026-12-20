@@ -4,6 +4,8 @@
 param(
     [ValidateSet('', 'Full', 'Quick')][string]$Mode = '',
     [switch]$NoPrompt,
+    [switch]$CheckOnly,       # get everything ready and check it, but run no stress test
+    [switch]$NoDownload,      # never offer to download missing test programs
     [switch]$SkipElevation
 )
 
@@ -18,6 +20,8 @@ if (-not $isAdmin -and -not $SkipElevation) {
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'))
     if ($Mode) { $argList += @('-Mode', $Mode) }
     if ($NoPrompt) { $argList += '-NoPrompt' }
+    if ($NoDownload) { $argList += '-NoDownload' }
+    if ($CheckOnly) { $argList += '-CheckOnly' }
     try {
         Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -Verb RunAs -ErrorAction Stop | Out-Null
     } catch {
@@ -76,14 +80,17 @@ function Find-ToolPath([string[]]$candidates) {
     foreach ($c in $candidates) { if (Test-Path $c) { return $c } }
     return $candidates[0]
 }
-$Tool = @{
-    HWiNFO = Find-ToolPath @((Join-Path $ToolDir 'tools\HWiNFO\HWiNFO64.EXE'), (Join-Path $KitDir '1 - HWiNFO\HWiNFO64.EXE'))
-    CDI    = Find-ToolPath @((Join-Path $ToolDir 'tools\CrystalDiskInfo\DiskInfo64.exe'), (Join-Path $KitDir '4 - CrystalDiskInfo\DiskInfo64.exe'))
-    CB     = Find-ToolPath @((Join-Path $ToolDir 'tools\Cinebench\Cinebench.exe'), (Join-Path $KitDir '5 - Cinebench R23\Cinebench.exe'))
-    FM     = Join-Path $ToolDir 'tools\FurMark_win64\furmark.exe'
-    MT     = Join-Path $ToolDir 'tools\memtest_vulkan\memtest_vulkan.exe'
-    Prof   = Find-ToolPath @((Join-Path $ToolDir 'profiles.local.json'), (Join-Path $ToolDir 'profiles.json'))   # local file (gitignored) wins
+function Get-ToolPaths {
+    return @{
+        HWiNFO = Find-ToolPath @((Join-Path $ToolDir 'tools\HWiNFO\HWiNFO64.EXE'), (Join-Path $KitDir '1 - HWiNFO\HWiNFO64.EXE'))
+        CDI    = Find-ToolPath @((Join-Path $ToolDir 'tools\CrystalDiskInfo\DiskInfo64.exe'), (Join-Path $KitDir '4 - CrystalDiskInfo\DiskInfo64.exe'))
+        CB     = Find-ToolPath @((Join-Path $ToolDir 'tools\Cinebench\Cinebench.exe'), (Join-Path $KitDir '5 - Cinebench R23\Cinebench.exe'))
+        FM     = Join-Path $ToolDir 'tools\FurMark_win64\furmark.exe'
+        MT     = Join-Path $ToolDir 'tools\memtest_vulkan\memtest_vulkan.exe'
+        Prof   = Find-ToolPath @((Join-Path $ToolDir 'profiles.local.json'), (Join-Path $ToolDir 'profiles.json'))   # local file (gitignored) wins
+    }
 }
+$Tool = Get-ToolPaths
 $nvsmi = (Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue).Source
 $NvRx = '(?i)NVIDIA|GeForce|RTX|dGPU'
 
@@ -136,7 +143,9 @@ foreach ($rd in @(Get-ChildItem $ResultsRoot -Directory -ErrorAction SilentlyCon
     }
 }
 function Save-Progress($phase, $status = 'running') {
-    @{ computer = $env:COMPUTERNAME; phase = $phase; status = $status; time = (Get-Date).ToString('s', $Inv) } | ConvertTo-Json | Set-Content (Join-Path $Out 'progress.json')
+    $js = @{ computer = $env:COMPUTERNAME; phase = $phase; status = $status; time = (Get-Date).ToString('s', $Inv) } | ConvertTo-Json
+    # antivirus or another program may be reading the file at this moment: try again instead of showing an error
+    for ($try = 0; $try -lt 10; $try++) { try { Set-Content (Join-Path $Out 'progress.json') $js -ErrorAction Stop; return } catch { Start-Sleep -Milliseconds 200 } }
 }
 
 Clear-Host
@@ -149,7 +158,36 @@ if ($prevCrash) {
     Say '!!! If you did not close it yourself, the PC crashed or restarted under load. That is a RED FLAG.' Red
 }
 
+# ---------------------------------------------------------------- test programs: offer to download what is missing
+$ToolNames = [ordered]@{ HWiNFO = 'HWiNFO (sensors)'; CB = 'Cinebench R23 (CPU)'; FM = 'FurMark (graphics card)'; MT = 'memtest_vulkan (graphics memory)'; CDI = 'CrystalDiskInfo (drives)' }
+function Get-MissingTools { return @($ToolNames.Keys | Where-Object { -not (Test-Path $Tool[$_]) }) }
+$missing = @(Get-MissingTools)
+if ($missing.Count) {
+    Say ''
+    Say ('Missing test programs: ' + (($missing | ForEach-Object { $ToolNames[$_] }) -join ', ')) Yellow
+    $setup = Join-Path $ToolDir 'setup.ps1'
+    if ($NoDownload) {
+        Say '  Download is switched off (-NoDownload).' Yellow
+    } elseif (-not (Test-Path $setup)) {
+        Say '  setup.ps1 is not next to this script, so they cannot be downloaded. If it was there before, your antivirus may have removed it: see "Antivirus warnings" in README.md.' Yellow
+    } else {
+        Say '  They can be downloaded now from their official sources (up to about 300 MB, needs internet).'
+        if (($missing -contains 'HWiNFO') -or ($missing -contains 'CDI')) { Say '  HWiNFO and CrystalDiskInfo also get installed on this PC (you can uninstall them later).' }
+        if ((Ask '  Download them now? Y / N (Enter = Y)' 'Y') -match '^(?i)y') {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $setup -Only ($missing -join ',') -FromTest | Out-Host
+            $Tool = Get-ToolPaths
+            $missing = @(Get-MissingTools)
+            if (-not $missing.Count) { Say '  All test programs are ready.' Green }
+        }
+    }
+    if ($missing.Count) {
+        Say ('Still missing: ' + (($missing | ForEach-Object { $ToolNames[$_] }) -join ', ') + '. Those parts will be skipped and the report will say so.') Red
+        if ((Ask '  Press Enter to test without them, or type Q to stop' '') -match '^(?i)q') { try { Stop-Transcript | Out-Null } catch {}; exit 1 }
+    }
+}
+
 # ---------------------------------------------------------------- mode
+if ($CheckOnly) { $Mode = 'Quick' }
 if (-not $Mode) {
     Say ''
     Say '  [1] Full test   (~25 min)  <- use this at the seller'
@@ -162,12 +200,8 @@ if ($Mode -eq 'Quick') {
 } else {
     $D = @{ Idle = 60; Combined = 600; Vram = 300; Cool = 90 }
 }
-Say ('Mode: ' + $Mode) Yellow
+Say ('Mode: ' + $(if ($CheckOnly) { 'check only (no stress test)' } else { $Mode })) Yellow
 
-# ---------------------------------------------------------------- tool presence
-$missing = @()
-foreach ($k in 'CB', 'FM', 'MT', 'HWiNFO', 'CDI') { if (-not (Test-Path $Tool[$k])) { $missing += ($k + ' (' + $Tool[$k] + ')') } }
-if ($missing.Count) { Say ('Missing tools: ' + ($missing -join '; ')) Yellow }
 if (-not $nvsmi) { Say 'nvidia-smi not found: no NVIDIA driver? GPU checks will be limited.' Yellow }
 
 # ================================================================= SYSTEM SNAPSHOT
@@ -384,6 +418,20 @@ if ($hwOk) {
     Say ('  [OK]  HWiNFO sensors connected (' + $Hw.Count + ' readings)') Green
 } else { Say '  [!!]  No HWiNFO data: CPU temperature, 16-pin voltage and WHEA counter will be missing.' Red }
 
+# ---------------------------------------------------------------- check only: stop before anything is stressed
+if ($CheckOnly) {
+    Head 'Check result'
+    foreach ($k in $ToolNames.Keys) { if ($missing -contains $k) { Say ('  [!!]  ' + $ToolNames[$k] + ' is missing') Red } else { Say ('  [OK]  ' + $ToolNames[$k]) Green } }
+    $ready = ($hwOk -and -not $missing.Count)
+    if ($ready) { Say 'Everything is ready. No stress test was run.' Green } else { Say 'Not ready: see the red lines above.' Red }
+    Close-HwShm
+    if ($hwStartedByUs) { Stop-Process -Id $hwStartedByUs.Id -Force -ErrorAction SilentlyContinue }
+    Save-Progress 'check only' 'finished'
+    try { Stop-Transcript | Out-Null } catch {}
+    if (-not $NoPrompt) { [void](Read-Host 'Press Enter to close') }
+    exit $(if ($ready) { 0 } else { 1 })
+}
+
 $K = @{
     CpuTemp  = (Find-HwKey '^CPU \(Tctl/Tdie\)$')
     CpuPower = (Find-HwKey '^CPU Package Power$')
@@ -554,13 +602,17 @@ if ($isAdmin -and (Test-Path $Tool.CDI)) {
             # the $ln match must be evaluated LAST so $Matches holds its groups
             if ($i -gt 0 -and $L[$i - 1] -match '^-{20,}' -and $ln -match '^\s\((\d{2})\)\s(.+)$') {
                 if ($cur) { $Drives += [pscustomobject]$cur }
-                $cur = [ordered]@{ Model = $Matches[2].Trim(); Size = ''; Interface = ''; Hours = $null; Writes = $null; HealthText = ''; HealthPct = $null; Temp = $null; Letters = ''; MediaErrors = $null; Realloc = $null; Pending = $null; Uncorrect = $null; Unsafe = $null; PctUsed = $null }
+                $cur = [ordered]@{ Model = $Matches[2].Trim(); Size = ''; Interface = ''; Hours = $null; Writes = $null; HealthText = ''; HealthPct = $null; Temp = $null; Letters = ''; MediaErrors = $null; Realloc = $null; Pending = $null; Uncorrect = $null; Unsafe = $null; PctUsed = $null; Starts = $null; Reads = $null; Firmware = ''; Link = '' }
                 continue
             }
             if (-not $cur) { continue }
             if ($ln -match '^\s+Disk Size : (.+)$') { $cur.Size = $Matches[1].Trim() }
             elseif ($ln -match '^\s+Interface : (.+)$') { $cur.Interface = $Matches[1].Trim() }
             elseif ($ln -match '^\s+Power On Hours : ([\d,]+)') { $cur.Hours = ToD $Matches[1] }
+            elseif ($ln -match '^\s+Power On Count : ([\d,]+)') { $cur.Starts = ToD $Matches[1] }
+            elseif ($ln -match '^\s+Host Reads : ([\d,]+) GB') { $cur.Reads = ToD $Matches[1] }
+            elseif ($ln -match '^\s+Firmware : (.+)$') { $cur.Firmware = $Matches[1].Trim() }
+            elseif ($ln -match '^\s+Transfer Mode : (.+)$') { $cur.Link = $Matches[1].Trim() }
             elseif ($ln -match '^\s+Host Writes : ([\d,]+) GB') { $cur.Writes = ToD $Matches[1] }
             elseif ($ln -match '^\s+Health Status : (.+)$') { $cur.HealthText = $Matches[1].Trim(); if ($cur.HealthText -match '\((\d+)\s*%\)') { $cur.HealthPct = [int]$Matches[1] } }
             elseif ($ln -match '^\s+Temperature : (\d+) C') { $cur.Temp = [int]$Matches[1] }
@@ -710,6 +762,7 @@ foreach ($x in $pre) {
     Add-Check $S $x.Text '' '' $st $(if ($x.Ok) { '' } else { $x.Fix })
 }
 if ($aborted) { $valid = $false; Add-Check $S 'Test finished' 'No - interrupted' 'Yes' 'flag' 'The run was stopped before the end. Re-run.' }
+foreach ($mk in $missing) { $valid = $false; Add-Check $S ('Test program available: ' + $ToolNames[$mk]) 'NO - not downloaded' 'available' 'warn' 'That part of the test was skipped, so this report does not cover it. Run again with internet access and let the tool download it.' }
 foreach ($nr in $NotRun) { $valid = $false; Add-Check $S ('Test program started: ' + $nr) 'NO - Windows or antivirus blocked it' 'started' 'warn' 'That part of the test did not run, so its results are missing. Allow it (SmartScreen: More info > Run anyway) and re-run.' }
 # GPU load: ignore FurMark's first 10 s warm-up, judge by the median (robust to short CPU-contention dips)
 $fmT0 = $(if ($script:fmStart) { $script:fmStart.AddSeconds(10) } else { [datetime]::MinValue })
@@ -1035,6 +1088,148 @@ foreach ($qk in $Q.Keys) {
     Add-Check $S $txt $(if ($yes) { 'YES' } else { 'no' }) 'no' $(if ($yes) { 'flag' } else { 'ok' }) ''
 }
 
+# ================================================================= GOOD TO KNOW (facts only - never changes the verdict)
+# Everything runs inside functions so short variable names cannot overwrite the script's own ($K, $D, $H ...).
+# No serial numbers, user names or installed programs are collected here.
+$Facts = New-Object System.Collections.Generic.List[object]
+function Add-Fact($group, $name, $value, $note = '') {
+    if ([string]::IsNullOrWhiteSpace([string]$value)) { return }
+    $Facts.Add([pscustomobject]@{ Group = $group; Name = $name; Value = [string]$value; Note = $note })
+}
+function Span([timespan]$ts) {
+    if ($ts.TotalMinutes -lt 60) { return ((F ([math]::Floor($ts.TotalMinutes))) + ' min') }
+    if ($ts.TotalHours -lt 48) { return ((F ([math]::Floor($ts.TotalHours))) + ' h ' + $ts.Minutes + ' min') }
+    return ((F ([math]::Floor($ts.TotalDays))) + ' days ' + $ts.Hours + ' h')
+}
+function Get-UsageFacts {
+    $g = 'How much it has been used'
+    $up = $testStart - $Sys.LastBoot
+    $n = 'Time since Windows last fully started, measured when the test began. Sleep and Fast Startup shutdowns do not reset it.'
+    if ($up.TotalMinutes -lt 60) { $n = 'It was started less than an hour before the test. Normal if it was switched on for you.' }
+    Add-Fact $g 'On since the last restart' (Span $up) $n
+
+    $main = @($Drives | Where-Object { $_.Letters -and $_.Letters -match [regex]::Escape($env:SystemDrive) }) | Select-Object -First 1
+    $age = $Prof.listing.claimed_age_months
+    if ($main -and $main.Hours) {
+        $n = 'From the Windows drive, so it covers the life of that drive. Some drives do not count idle or sleep time, so the real figure can be higher.'
+        Add-Fact $g 'Total hours switched on' ((F $main.Hours '#,0') + ' h') $n
+        if ($age) { Add-Fact $g 'Average use per day' ((F ($main.Hours / ($age * 30.4)) '0.0') + ' h a day') ('If the PC really is ' + $age + ' months old, as the listing says.') }
+    }
+    if ($main -and $main.Starts -and $main.Hours) {
+        $perStart = $main.Hours / $main.Starts
+        # laptops power the drive down all the time, which makes this count meaningless (thousands of "starts" a year)
+        if ($perStart -ge 0.5) { Add-Fact $g 'Times switched on' ((F $main.Starts '#,0') + ' times') ('About ' + (F $perStart '0.0') + ' h each time.') }
+    }
+    if ($main -and $main.Writes) {
+        $n = ''
+        if ($main.Hours) { $n = 'About ' + (F ($main.Writes / $main.Hours) '0.0') + ' GB per hour of use.' }
+        if ($main.Reads) { $n = ((F ($main.Reads / 1000) '0.0') + ' TB read. ' + $n).Trim() }
+        Add-Fact $g 'Written to the Windows drive' ((F ($main.Writes / 1000) '0.0') + ' TB') $n
+    }
+    # last 30 days from the event log (only as far back as the log or this Windows install goes)
+    try {
+        $oldest = (Get-WinEvent -LogName System -Oldest -MaxEvents 1 -ErrorAction Stop).TimeCreated
+        $today = (Get-Date).Date; $used = 0; $span = 0
+        for ($i = 0; $i -lt 30; $i++) {
+            $a = $today.AddDays(-$i)
+            if ($a.AddDays(1) -le $oldest) { break }
+            $span++
+            if (Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $a; EndTime = $a.AddDays(1) } -MaxEvents 1 -ErrorAction SilentlyContinue) { $used++ }
+        }
+        if ($span) { Add-Fact $g 'Days used recently' ([string]$used + ' of the last ' + $span + ' days') 'Days on which Windows logged any activity, today included.' }
+        # Kernel-Boot 27: 0 = full start, 1 = Fast Startup, 2 = back from hibernation
+        $bt = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Boot'; Id = 27; StartTime = $today.AddDays(-29) } -ErrorAction SilentlyContinue | Where-Object { [int]$_.Properties[0].Value -in 0, 1 })
+        if ($span -and $bt.Count) { Add-Fact $g 'Starts and restarts' ([string]$bt.Count + ' in ' + $span + ' days') 'Includes restarts for updates. Waking from sleep is not counted.' }
+    } catch {}
+    $wKey = Find-HwKey '^Wear Level$' '(?i)^Battery'
+    $wear = Stat (HwSeries @($wKey) $null 'max')
+    if ($wear) { Add-Fact $g 'Battery wear' ((F $wear.Max) + '%') 'How much of its original capacity the battery has lost.' }
+}
+function Get-InsideFacts {
+    $g = 'What is inside'
+    try {
+        $arr = @(Get-CimInstance Win32_PhysicalMemoryArray -ErrorAction Stop | Where-Object { $_.Use -eq 3 -or $null -eq $_.Use })
+        $slots = ($arr | Measure-Object MemoryDevices -Sum).Sum
+        if ($slots) { Add-Fact $g 'Memory slots' ([string]$mods.Count + ' of ' + $slots + ' used') $(if ($slots -gt $mods.Count) { 'There is room to add more later.' } else { 'All slots are used: an upgrade means replacing the sticks.' }) }
+    } catch {}
+    $parts = @($mods | Group-Object { ((([string]$_.Manufacturer) + ' ' + ([string]$_.PartNumber)) -replace '\s+', ' ').Trim() } | ForEach-Object { [string]$_.Count + 'x ' + $_.Name })
+    Add-Fact $g 'Memory sticks' ($parts -join ', ') $(if ($parts.Count -gt 1) { 'The sticks are different models.' } elseif ($mods.Count -gt 1) { 'Matching sticks.' } else { '' })
+    if ($nvsmi) {
+        $q = (& $nvsmi -i 0 -q -d MEMORY 2>$null) -join "`n"
+        if ($q -match 'BAR1 Memory Usage\s+Total\s+:\s+(\d+) MiB') {
+            $bar = [double]$Matches[1]
+            $on = ($Gpu.VramMiB -and $bar -ge 0.9 * $Gpu.VramMiB)
+            Add-Fact $g 'Resizable BAR' $(if ($on) { 'On' } else { 'Off' }) $(if ($on) { 'Lets the CPU reach all of the graphics memory. A little extra speed in some games.' } else { 'A free BIOS setting that gives a little extra speed in some games.' })
+        }
+    }
+    try {
+        $vc = Get-CimInstance Win32_VideoController -ErrorAction Stop | Where-Object { $_.Name -eq $Gpu.Name } | Select-Object -First 1
+        if ($vc -and $vc.DriverDate) { Add-Fact $g 'Graphics driver' ([string]$Gpu.Driver + ', ' + $vc.DriverDate.ToString('MMM yyyy', $Inv)) ((F ([math]::Max(0, ((Get-Date) - $vc.DriverDate).TotalDays))) + ' days old.') }
+        if ($vc -and $vc.CurrentRefreshRate) { Add-Fact $g 'Screen during the test' ([string]$vc.CurrentHorizontalResolution + ' x ' + $vc.CurrentVerticalResolution + ', ' + $vc.CurrentRefreshRate + ' Hz') 'The main screen connected to the graphics card.' }
+    } catch {}
+    $sb = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' -ErrorAction SilentlyContinue).UEFISecureBootEnabled
+    if ($null -ne $sb) { Add-Fact $g 'Secure Boot' $(if ($sb -eq 1) { 'On' } else { 'Off' }) 'Some online games need it on. It is a BIOS setting.' }
+    if ($isAdmin) {
+        try {
+            $tpm = Get-CimInstance -Namespace 'root\cimv2\security\microsofttpm' -ClassName Win32_Tpm -ErrorAction Stop | Select-Object -First 1
+            if ($tpm) { Add-Fact $g 'Security chip (TPM)' ('Version ' + (([string]$tpm.SpecVersion) -split ',')[0]) 'Windows 11 needs version 2.0.' }
+            else { Add-Fact $g 'Security chip (TPM)' 'Not found' 'Windows 11 needs it. Usually a BIOS setting.' }
+        } catch {}
+        try {
+            $bl = Get-CimInstance -Namespace 'root\cimv2\security\microsoftvolumeencryption' -ClassName Win32_EncryptableVolume -ErrorAction Stop | Where-Object { $_.DriveLetter -eq $env:SystemDrive } | Select-Object -First 1
+            if ($bl) { Add-Fact $g 'Windows drive encryption' $(if ($bl.ProtectionStatus -eq 1) { 'On (BitLocker)' } else { 'Off' }) $(if ($bl.ProtectionStatus -eq 1) { 'Get the recovery key from the seller, or reinstall Windows after buying.' } else { '' }) }
+        } catch {}
+    }
+    try {
+        $na = @(Get-NetAdapter -Physical -ErrorAction Stop | Where-Object { $_.InterfaceDescription -notmatch '(?i)bluetooth|virtual|remote ndis' } | ForEach-Object { $_.InterfaceDescription + $(if ($_.Status -eq 'Up') { ' (connected, ' + $_.LinkSpeed + ')' } else { '' }) })
+        Add-Fact $g 'Network' ($na -join '; ') ''
+    } catch {}
+    try {
+        $vols = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction Stop | Where-Object { $_.Size -and $_.DeviceID -ne $kitDrive } | ForEach-Object { $_.DeviceID + ' ' + (F ($_.FreeSpace / 1GB)) + ' of ' + (F ($_.Size / 1GB)) + ' GB' })
+        Add-Fact $g 'Free space' ($vols -join '; ') ''
+    } catch {}
+    foreach ($dr in ($Drives | Where-Object { $_.Link -match '^PCIe' })) {
+        $two = @($dr.Link -split '\s*\|\s*')
+        $n = 'Firmware ' + $dr.Firmware + '.'
+        if ($two.Count -eq 2 -and $two[0] -ne $two[1]) { $n = 'The drive can do ' + $two[1] + ': it is in a slower slot, or saving power. ' + $n } elseif ($two.Count -eq 2) { $n = 'Running at its full link speed. ' + $n }
+        Add-Fact $g ('Link: ' + $dr.Model) $two[0] $n
+    }
+}
+function Get-TestFacts {
+    $g = 'During this test'
+    $peak = 0; $cpuAt = 0; $gpuAt = 0; $wh = 0.0; $prev = $null
+    if ($K.CpuPower -and $K.GpuPower) {
+        foreach ($r in $Hw.Rows) {
+            if (-not ($r.V.ContainsKey($K.CpuPower) -and $r.V.ContainsKey($K.GpuPower))) { continue }
+            $sum = $r.V[$K.CpuPower] + $r.V[$K.GpuPower]
+            if ($sum -gt $peak) { $peak = $sum; $cpuAt = $r.V[$K.CpuPower]; $gpuAt = $r.V[$K.GpuPower] }
+            if ($prev) { $sec = ($r.T - $prev).TotalSeconds; if ($sec -gt 0 -and $sec -lt 30) { $wh += $sum * $sec / 3600 } }
+            $prev = $r.T
+        }
+    }
+    if ($peak -gt 0) {
+        Add-Fact $g 'Highest CPU + graphics power' ((F $peak) + ' W') ('CPU ' + (F $cpuAt) + ' W + graphics card ' + (F $gpuAt) + ' W at the same moment. Fans, drives and the board add more on top.')
+        Add-Fact $g 'Energy used by CPU + graphics' ((F $wh) + ' Wh') 'Over the whole test, idle and cool-down included.'
+    }
+    $fan = @()
+    foreach ($fk in $Hw.AllKeys) {
+        if ($Hw.Units[$fk] -ne 'RPM') { continue }
+        $all = Stat (HwSeries @($fk) $null 'max'); if (-not $all -or $all.Max -le 0) { continue }
+        $idle = Stat (HwSeries @($fk) @('Idle') 'avg')
+        $nm = ($fk -split ' \| ', 2)[1]; if ($nm -notmatch '(?i)fan|pump') { $nm += ' fan' }
+        $fan += ($nm + ' ' + $(if ($idle) { (F $idle.Avg) + ' -> ' } else { '' }) + (F $all.Max))
+    }
+    if ($fan.Count) { Add-Fact $g 'Fan speeds (idle -> highest)' (($fan -join '; ') + ' RPM') 'Fans should speed up under load. 0 at idle is normal for many graphics cards.' }
+    $fmo = Get-Content (Join-Path $Out 'furmark-out.txt') -Raw -ErrorAction SilentlyContinue
+    if ($fmo -match 'FPS \(min/avg/max\)\s*:\s*(\d+)\s*/\s*(\d+)\s*/\s*(\d+)') {
+        $avgFps = $Matches[2]; $res = ''; if ($fmo -match 'resolution\s*:\s*(\d+x\d+)') { $res = ' at ' + $Matches[1] }
+        Add-Fact $g 'FurMark speed' ($avgFps + ' FPS average') ('Measured' + $res + ' while the CPU was also fully loaded. Only useful for comparing runs of this tool, not game speed.')
+    }
+    $hotNow = Stat (HwSeries @($K.CpuTemp) @('Full load') 'avg'); $gpuNow = Stat (HwSeries @($K.GpuTemp) @('Full load') 'avg')
+    if ($hotNow -and $gpuNow) { Add-Fact $g 'Average temperature under full load' ('CPU ' + (F $hotNow.Avg) + ' C, graphics ' + (F $gpuNow.Avg) + ' C') 'The highest values are in the sections above.' }
+}
+foreach ($part in 'Get-UsageFacts', 'Get-InsideFacts', 'Get-TestFacts') { try { & $part } catch { Say ('  (some extra facts could not be read: ' + $_.Exception.Message + ')') } }
+
 # ================================================================= REPORT
 $flags = @($Checks | Where-Object { $_.Status -eq 'flag' }).Count
 $warns = @($Checks | Where-Object { $_.Status -eq 'warn' }).Count
@@ -1096,6 +1291,20 @@ foreach ($sec in ($Checks | Select-Object -ExpandProperty Section -Unique)) {
     }
     [void]$rowsHtml.Append('</tbody></table></section>')
 }
+$factsHtml = ''
+if ($Facts.Count) {
+    $fb = New-Object System.Text.StringBuilder
+    [void]$fb.Append('<section><h2>Good to know</h2><p class="small">Facts about this PC. They do not change the result above.</p>')
+    foreach ($fg in ($Facts | Select-Object -ExpandProperty Group -Unique)) {
+        [void]$fb.Append('<h3>' + (HtmlEnc $fg) + '</h3><div class="tiles">')
+        foreach ($fi in ($Facts | Where-Object { $_.Group -eq $fg })) {
+            [void]$fb.Append('<div class="tile"><div class="tn">' + (HtmlEnc $fi.Name) + '</div><div class="tv' + $(if ($fi.Value.Length -gt 26) { ' long' } else { '' }) + '">' + (HtmlEnc $fi.Value) + '</div>' + $(if ($fi.Note) { '<div class="tt">' + (HtmlEnc $fi.Note) + '</div>' } else { '' }) + '</div>')
+        }
+        [void]$fb.Append('</div>')
+    }
+    [void]$fb.Append('</section>')
+    $factsHtml = $fb.ToString()
+}
 $files = (Get-ChildItem $Out -File | Where-Object { $_.Name -notmatch '^(report\.html|progress\.json)$' } | ForEach-Object { '<li>' + (HtmlEnc $_.Name) + '</li>' }) -join ''
 $dur = [int](($testEnd - $testStart).TotalMinutes)
 $html = @"
@@ -1124,6 +1333,10 @@ tr.flag td{background:#fef3f2}tr.warn td{background:#fffaeb}
 .legend{margin-bottom:6px}.lg{margin-right:16px;font-size:13px}.lg i{display:inline-block;width:14px;height:3px;margin-right:6px;vertical-align:middle}
 .small{color:var(--mute);font-size:13px}.box{background:#fff;border:1px solid var(--line);border-radius:8px;padding:14px 18px}
 .box li{margin:4px 0}
+h3{font:600 14px Bahnschrift,"Segoe UI",sans-serif;margin:16px 0 8px;color:var(--mute)}
+.tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:10px}
+.tile{background:#fff;border:1px solid var(--line);border-radius:8px;padding:12px 14px;overflow-wrap:anywhere}
+.tn{font-size:13px;color:var(--mute)}.tv{font:600 20px/1.3 Bahnschrift,"Segoe UI",sans-serif;margin:2px 0 4px}.tv.long{font-size:15px}.tt{font-size:12.5px;line-height:1.45;color:#3d3a34}
 </style></head><body>
 <header><h1>PC Test Report</h1>
 <div class="meta">$(HtmlEnc $Sys.CpuName) &middot; $(HtmlEnc $Gpu.Name) &middot; $($Sys.RamTotalGB) GB RAM &middot; $(HtmlEnc $Sys.Board)<br>
@@ -1133,6 +1346,7 @@ $((Get-Date).ToString('yyyy-MM-dd HH:mm', $Inv)) &middot; $Mode test, $dur min &
 <main>
 $svg
 $($rowsHtml.ToString())
+$factsHtml
 <section><h2>How to read this - and when to trust it</h2><div class="box"><ul>
 <li><b>Results move a little between runs.</b> Cinebench varies about &plusmn;2-3%, temperatures about &plusmn;3 &deg;C. Room temperature counts: a hot room adds roughly the same degrees to every temperature.</li>
 <li><b>A result is wrong (not the PC's fault) when</b> the first section shows a problem: on battery, power-saving mode, monitor plugged into the motherboard, other programs busy, or the GPU not fully loaded. Fix and re-run.</li>
@@ -1151,7 +1365,7 @@ $($rowsHtml.ToString())
 $reportPath = Join-Path $Out 'report.html'
 [IO.File]::WriteAllText($reportPath, $html, (New-Object Text.UTF8Encoding($false)))
 $Checks | Export-Csv (Join-Path $Out 'checks.csv') -NoTypeInformation -Encoding UTF8
-$summary = [ordered]@{ computer = $env:COMPUTERNAME; mode = $Mode; valid = $valid; flags = $flags; warnings = $warns; profile = $Prof.id; system = $Sys; gpu = $Gpu; cinebench = $cbSingle; cinebench_loop = $cbLoopVals; started = $testStart.ToString('s', $Inv); ended = $testEnd.ToString('s', $Inv) }
+$summary = [ordered]@{ computer = $env:COMPUTERNAME; mode = $Mode; valid = $valid; flags = $flags; warnings = $warns; profile = $Prof.id; system = $Sys; gpu = $Gpu; cinebench = $cbSingle; cinebench_loop = $cbLoopVals; good_to_know = $Facts; started = $testStart.ToString('s', $Inv); ended = $testEnd.ToString('s', $Inv) }
 ($summary | ConvertTo-Json -Depth 5) | Set-Content (Join-Path $Out 'summary.json') -Encoding UTF8
 Save-Progress 'done' 'done'
 
